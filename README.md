@@ -25,6 +25,7 @@ LoRAをスタック形式で読み込みます
 - 量子化モデルへのLoRA適用はComfyUI標準の逆量子化パッチ経由で行われます (ComfyUI v0.27.0以降が必要)
 - 非対応バージョンのComfyUIでは明確なエラーメッセージを表示します
 - モデル情報ダイアログに量子化形式 (INT8 ConvRot等) が表示されます
+- `int8_rowwise` 形式の拡散モデルは、本体が対応する `int8_tensorwise` に読み替えて読み込みます (`KeyError: 'int8_rowwise'` の対策。CLIP / VAE 入りのチェックポイントは非対応)
 
 ### NVFP4 対応
 - ComfyUI 形式 (comfy_quant) の NVFP4 モデルを Checkpoint Loader / Selector から読み込めます
