@@ -592,6 +592,8 @@ def format_label(info: dict | None) -> str:
     for fmt in sorted(formats):
         if fmt == "int8_tensorwise":
             labels.append("INT8 ConvRot" if info.get("convrot") else "INT8 Tensorwise")
+        elif fmt == INT8_ROWWISE:
+            labels.append("INT8 ConvRot (rowwise)" if info.get("convrot") else "INT8 Rowwise")
         elif fmt == "float8_e4m3fn":
             labels.append("FP8 (e4m3fn)")
         elif fmt == "float8_e5m2":
@@ -622,7 +624,81 @@ def is_int8_convrot(info: dict | None) -> bool:
     """検出結果が INT8 ConvRot かどうか。"""
     if not info:
         return False
-    return "int8_tensorwise" in info.get("formats", set()) and info.get("convrot", False)
+    return bool(info.get("formats", set()) & {"int8_tensorwise", INT8_ROWWISE}) and info.get("convrot", False)
+
+
+# ===============================================
+# INT8 rowwise -> int8_tensorwise の正規化
+# ===============================================
+
+INT8_ROWWISE = "int8_rowwise"
+
+
+def needs_int8_rowwise_fix(info: dict | None) -> bool:
+    """
+    ComfyUI 本体が知らない "int8_rowwise" ラベルを含むファイルか。
+    将来、本体が int8_rowwise に正式対応したら何もしない。
+    """
+    if not info or INT8_ROWWISE not in info.get("formats", set()):
+        return False
+    try:
+        from comfy.quant_ops import QUANT_ALGOS
+    except Exception:
+        return True
+    return INT8_ROWWISE not in QUANT_ALGOS
+
+
+def normalize_int8_rowwise(sd: dict, metadata: dict | None) -> tuple:
+    """
+    "int8_rowwise" を ComfyUI 標準の "int8_tensorwise" として読めるようにする。
+
+    本体の int8_tensorwise は、名前に反して出力行ごとのスケール [N, 1] も扱える
+    (公式の INT8 ConvRot モデルと同じ構造)。そのためラベルとスケールの形状だけを直し、
+    重みの値は変更しない。想定外の構造はノイズ画像になるのを避けるためエラーにする。
+    戻り値: (sd, metadata, 変換したレイヤー数)
+    """
+    import torch
+
+    metadata = dict(metadata or {})
+    fixed = 0
+
+    def _fix(layer: str, conf: dict) -> bool:
+        nonlocal fixed
+        if not isinstance(conf, dict) or conf.get("format") != INT8_ROWWISE:
+            return False
+        weight = sd.get(f"{layer}.weight")
+        scale_key = f"{layer}.weight_scale"
+        scale = sd.get(scale_key)
+        if weight is None or scale is None:
+            raise RuntimeError(f"int8_rowwise: {layer} の weight / weight_scale が見つかりません")
+        if weight.dtype != torch.int8 or weight.ndim != 2:
+            raise RuntimeError(
+                f"int8_rowwise: {layer}.weight が想定外の構造です ({weight.dtype}, {tuple(weight.shape)})")
+        rows = weight.shape[0]
+        if scale.numel() == rows and tuple(scale.shape) in ((rows,), (rows, 1)):
+            if scale.ndim == 1:
+                sd[scale_key] = scale.reshape(rows, 1)
+        elif scale.numel() != 1:
+            raise RuntimeError(
+                f"int8_rowwise: {layer}.weight_scale が行単位ではありません "
+                f"(weight {tuple(weight.shape)}, scale {tuple(scale.shape)})")
+        conf["format"] = "int8_tensorwise"
+        fixed += 1
+        return True
+
+    quant_meta = metadata.get("_quantization_metadata")
+    if quant_meta:
+        parsed = json.loads(quant_meta)
+        for layer, conf in parsed.get("layers", {}).items():
+            _fix(layer, conf)
+        metadata["_quantization_metadata"] = json.dumps(parsed)
+
+    for key in [k for k in sd if k.endswith(".comfy_quant")]:
+        conf = json.loads(sd[key].numpy().tobytes())
+        if _fix(key[: -len(".comfy_quant")], conf):
+            sd[key] = torch.tensor(list(json.dumps(conf).encode("utf-8")), dtype=torch.uint8)
+
+    return sd, metadata, fixed
 
 
 # ===============================================

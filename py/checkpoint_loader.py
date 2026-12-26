@@ -8,6 +8,8 @@ from .quant_utils import (
     check_quant_loadable,
     scan_safetensors,
     comfy_supports_layer_quant,
+    needs_int8_rowwise_fix,
+    normalize_int8_rowwise,
 )
 from .gguf_utils import (
     is_gguf,
@@ -153,7 +155,27 @@ def _is_diffusion_only(full_path: str, info: dict | None) -> bool:
     return bool(scanned and scanned.get("diffusion_only"))
 
 
-def _load_diffusion_only(full_path: str, name: str):
+def _load_int8_rowwise(full_path: str, model_options: dict | None = None, disable_dynamic: bool = False):
+    """
+    int8_rowwise の拡散モデルを int8_tensorwise に正規化してロードする。
+    comfy.sd.load_diffusion_model と同じ引数を取り、ComfyUI が後からモデルを
+    読み直す場合 (cached_patcher_init) にも同じ正規化を通す。
+    """
+    import comfy.sd
+    import comfy.utils
+    model_options = model_options or {}
+    sd, metadata = comfy.utils.load_torch_file(full_path, return_metadata=True)
+    sd, metadata, fixed = normalize_int8_rowwise(sd, metadata)
+    logging.info(f"[JupoCheckpoint] int8_rowwise を int8_tensorwise として読み込みます ({fixed} レイヤー)")
+    model = comfy.sd.load_diffusion_model_state_dict(
+        sd, model_options=model_options, metadata=metadata, disable_dynamic=disable_dynamic)
+    if model is None:
+        raise RuntimeError(f"モデル形式を判定できません: {full_path}")
+    model.cached_patcher_init = (_load_int8_rowwise, (full_path, model_options))
+    return model
+
+
+def _load_diffusion_only(full_path: str, name: str, info: dict | None = None):
     """
     拡散モデル単体 (NVFP4 / INT4 / MiniMax H3 Image 等) を UNETLoader と同じ方法でロードする。
     CLIP / VAE は含まれないため (MODEL, None, None) を返す。
@@ -161,7 +183,15 @@ def _load_diffusion_only(full_path: str, name: str):
     import comfy.sd
     logging.info(f"[JupoCheckpoint] 拡散モデル単体のファイルを検出: {name}")
     with _suppress_anima_posembed_warnings() if _is_anima_checkpoint(name) else contextlib.nullcontext():
-        model = comfy.sd.load_diffusion_model(full_path)
+        if needs_int8_rowwise_fix(info):
+            if "convrot" in name.lower() and not info.get("convrot"):
+                logging.warning(
+                    "[JupoCheckpoint] ファイル名は ConvRot ですが、メタデータに convrot 指定がありません。"
+                    "画像がノイズになる場合はモデル側のメタデータ不備です"
+                )
+            model = _load_int8_rowwise(full_path)
+        else:
+            model = comfy.sd.load_diffusion_model(full_path)
     logging.info(
         "[JupoCheckpoint] 拡散モデル単体のため CLIP / VAE は出力されません。"
         "CLIP / VAE は別のローダーで読み込んでください"
@@ -197,7 +227,12 @@ def _load_checkpoint_auto(path: str):
     except Exception:
         full_path = None
     if full_path and _is_diffusion_only(full_path, info):
-        return _load_diffusion_only(full_path, path)
+        return _load_diffusion_only(full_path, path, info)
+    if needs_int8_rowwise_fix(info):
+        raise RuntimeError(
+            f"int8_rowwise 形式の CLIP / VAE 入りチェックポイント ({path}) には未対応です。"
+            "拡散モデル単体のファイルか int8_tensorwise 形式のモデルを使用してください"
+        )
 
     # checkpoints フォルダ以外 (diffusion_models) にあるフルチェックポイント
     if full_path and path not in folder_paths.get_filename_list("checkpoints"):
